@@ -4870,3 +4870,107 @@ stubbed-qsub dry run on this container, not by a real submission, and its
 `simulator_sha256` is this container's local build -- i.e. it was
 misleading provenance for a run that never happened. The first real
 submission writes its own manifest.
+
+## 2026-12-04: the raw kappa2_r estimator has a +(2l+2)/N bias floor --
+## and equal_area's reported l>=3 "plateau" sits on it at every
+## statistics level this campaign has run
+
+Found while sizing a higher-statistics n_refine<=512 run. Three
+measurements, all on real Ising data from `bin/lean_harmonic_stats`.
+
+**1. Autocorrelation is small** (Sokal windowed tau_int, n_skip=1, naive,
+24000/24000/12000 measurements):
+
+```
+n_refine   M^2    P_l3   offdiag_l3   P_l8      (0.5 = independent)
+   16     0.77    0.67      0.52      0.60
+   32     1.06    0.76      0.56      0.78
+   64     1.16    0.76      0.58      0.89
+```
+
+The off-diagonal M_3 terms that feed kappa2_r are essentially independent
+sweep to sweep; M^2 (Binder) shows mild growth with n, consistent with
+Wolff's small dynamical exponent. So the 2026-08-25 "tau_int ~ O(1) by
+argument" closure of PLAN.md step 4 now has a measurement behind it.
+
+**2. A measurement costs about as much as an update sweep** (n=64, 2000
+sweeps of 4 Metropolis + 5 Wolff): ~8.6 ms/sweep, ~8-10 ms/measurement.
+So at the production n_skip=2 one measurement costs ~26 ms vs ~17 ms at
+n_skip=1. Combined with (1), n_skip=1 would buy at most ~25-30% more
+effective samples per CPU-second for kappa2_r. n_skip=2 is near-optimal.
+
+**3. kappa2_r is biased upward by ~2*tau_int*(2l+2)/N, independent of
+n_refine.** kappa2_r is quadratic in M_l, and `analyze_blocks` computes it
+from the sample-mean matrix with no bias correction -- so sampling noise
+always ADDS eigenvalue spread. Tested at l=1,2, where the truth is exactly
+0 by icosahedral symmetry (journal 2026-10-04): splitting one long run
+into disjoint chunks of N, `kappa2_r * N/(2l+2)` came out 1.1-1.5 and
+FLAT in N from 750 to 12000, at l=1,2,3,5,8 alike -- pure 1/N bias, with
+the ~1.2 excess over the Gaussian-Wishart prediction matching 2*tau_int at
+n_skip=1. The standard delete-one-block jackknife bias correction
+(B*theta_full - (B-1)*mean(theta_loo)) removed it: raw values 4-35 sigma
+above zero became consistent with 0 within ~1 sigma at every l and N.
+
+**Applied to the reported production numbers** (journal 2026-09-02,
+n_refine=512, N = 32 x 35000 = 1.12M, floor = (2l+2)/N):
+
+```
+ l    floor    naive  naive/floor   eqarea  eqarea/floor
+ 1   3.6e-6   9.5e-6      2.7       7.4e-6      2.1     <- truth exactly 0
+ 2   5.4e-6   8.4e-6      1.6       5.9e-6      1.1     <- truth exactly 0
+ 3   7.1e-6   5.2e-5      7.3       1.2e-5      1.7
+ 4   8.9e-6   4.0e-5      4.5       1.2e-5      1.3
+ 5   1.1e-5   3.9e-5      3.6       1.2e-5      1.1
+ 6   1.3e-5   3.2e-5      2.6       1.8e-5      1.4
+ 7   1.4e-5   4.3e-5      3.0       1.9e-5      1.3
+ 8   1.6e-5   4.6e-5      2.9       1.6e-5      1.0
+```
+
+equal_area's l>=3 values sit at 1.0-1.7x the floor -- the same range as
+l=1,2 (1.1-2.1x), which are known to be pure noise. naive's are 2.6-7.3x
+above it, i.e. genuinely nonzero. The same holds at the two other
+statistics levels on record: the 16-shard ladder (N=1.6M, floor l=6
+8.7e-6, reported eqarea l=6 7.4e-6 / 1.05e-5) and the 100-shard ladder
+(N=1e7, floor l=3 8e-7, reported eqarea/eqrp l=3 "~1e-6 range"). Across a
+9x span in N the reported eqarea value tracks 1/N -- the signature of
+estimator bias, not physics. It also explains, without any new physics,
+why the naive/eqarea ratio was "30-40x" at N=1e7 but "~3-4x" at
+N=1.12M (journal 2026-09-02 flagged that drop as possibly just error
+bars): the floor rose by 1e7/1.12e6 ~ 9x, and 35/9 ~ 4.
+
+**What this does and does not establish.** It strongly suggests the
+"equal_area plateau that does not shrink with refinement" is the
+statistical floor: N is held fixed per ladder point, so the floor is a
+flat line in 1/L, which is exactly what was seen. It does NOT show
+equal_area restores SO(3) -- only that the existing data cannot
+distinguish it from exact symmetry. naive's l>=3 signal survives the
+floor comfortably and remains a real, open finding. The table above
+compares journal-reported values to an arithmetic floor; the decisive
+check is re-running the analysis on the raw shards with the correction,
+which needs the data on SCC (this container has none):
+
+    plot_mesh_compare_full.py <naive> <eqarea> --bias_corrected
+
+**Code changes (additive; every existing output is unchanged):**
+- `symmetry_test.analyze_blocks` now also returns `kappa2_r_bc` (+err),
+  the jackknife-bias-corrected estimate.
+- `plot_mesh_compare_full.py --bias_corrected` additionally writes
+  `mesh_compare_kappa2_r_bc_vs_invL.png` on a linear y-axis (the corrected
+  value can legitimately go negative), with a zero line.
+- Validated end to end through the real plotting path on a 4-shard naive
+  + equal_area ladder (n=8,12,16): raw values matched the floor at every
+  l; corrected values consistent with 0.
+
+**New push script, `cluster/sge/submit_lean_ladder_512_histats.sh`.**
+Ladder to 512, `N_SHARDS` 32 -> 96 (overridable), every physics and
+per-shard statistics parameter identical to the 768 push so the shards
+POOL with that push's n<=512 shards: 96+32 = 128 shards = 4x N, error bars
+halve, floor quarters. Identical `jack_block_size` is required, not just
+convenient: the bias correction assumes equal-size blocks. `h_rt` 120h
+-> 48h and `-pe omp` 4 -> 2, since 512 is now the top rung. Seed ranges
+are computed from N_SHARDS (the 768 script's fixed +1000 spacing would
+have collided at 96 shards: its short arm alone is 1056 tasks) and
+asserted disjoint from every earlier push: [940000, 942880) at defaults.
+Dry-run against a stubbed qsub, and the printed pooling recipe executed
+against a fake 768 run directory (n=4 and 512 linked, n=768 excluded).
+Not submitted.

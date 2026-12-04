@@ -38,6 +38,13 @@ detail/status, `journal.md` for how each conclusion was reached):
   `Delta_l_pair`/`delta_l` show no naive-vs-equal_area discrepancy — the
   symmetry-breaking signal lives specifically in the off-diagonal `M_l`
   channel, not in these observables (a useful negative control).
+  **Caveat (2026-12-04, journal same date): the raw `kappa2_r` estimator
+  carries a +(2l+2)/N statistical bias floor, independent of n_refine,
+  and equal_area's reported l>=3 values sit on it at all three statistics
+  levels on record.** The equal_area "plateau" may therefore be the
+  floor, not physics; naive's l>=3 signal is well above it. Use
+  `kappa2_r_bc` (`plot_mesh_compare_full.py --bias_corrected`) for any
+  claim about whether kappa2_r is zero.
 
 ## Relationship to `IsingS2/`
 

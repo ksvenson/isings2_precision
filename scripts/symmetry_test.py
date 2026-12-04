@@ -235,6 +235,20 @@ def analyze_blocks(l_max, blocks, min_blocks_factor=5):
 
         _, r_err = jackknife_error(r_full, r_jk)
         _, k2_err = jackknife_error(k2_full, k2_jk)
+
+        # Bias-corrected kappa2_r (added 2026-12-04, journal.md same date).
+        # kappa2_r is QUADRATIC in M_l, so sampling noise in the estimated
+        # matrix always ADDS eigenvalue spread: E[k2_full] ~= k2_true +
+        # 2*tau_int*(dim+1)/N. That floor is independent of n_refine (it
+        # depends only on the measurement count N, which production holds
+        # fixed per ladder point), so it shows up as a resolution-independent
+        # "plateau". Verified on real Ising data at l=1,2, where the truth is
+        # exactly 0 by icosahedral symmetry: raw values sat 4-35 sigma above
+        # zero, and this correction returned them to 0 within ~1 sigma at
+        # every N tested. Standard delete-one jackknife bias correction,
+        # removing the O(1/N) term; blocks must be >> tau_int (they are).
+        # k2_err is reused as its error: correct to leading order.
+        k2_bc = n_blocks * k2_full - (n_blocks - 1) * np.mean(k2_jk)
         _, k3_err = jackknife_error(k3_full, k3_jk)
         _, k4_err = jackknife_error(k4_full, k4_jk)
 
@@ -258,6 +272,7 @@ def analyze_blocks(l_max, blocks, min_blocks_factor=5):
             dict(
                 l=l, dim=dim, R_l=r_full, R_l_err=r_err, chi2=chi2, dof=dof, c_hat=c_hat,
                 kappa2_r=k2_full, kappa2_r_err=k2_err,
+                kappa2_r_bc=k2_bc, kappa2_r_bc_err=k2_err,
                 kappa3_r=k3_full, kappa3_r_err=k3_err,
                 kappa4_r=k4_full, kappa4_r_err=k4_err,
             )
