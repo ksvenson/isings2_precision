@@ -239,7 +239,8 @@ on_error() {
   if ((${#SUBMITTED[@]})); then
     echo "       Already submitted (qdel these before retrying): ${SUBMITTED[*]}" >&2
   else
-    echo "       Nothing was submitted." >&2
+    echo "       No job ids were recorded. (If the error above is an unparseable" >&2
+    echo "       qsub output, that one job may exist anyway: qstat -u \$USER.)" >&2
   fi
 }
 set -E   # without errtrace, the ERR trap never fires inside functions or \$(...)
@@ -253,6 +254,7 @@ qsub_id() {
   id="${out%%.*}"
   if [[ ! "$id" =~ ^[0-9]+$ ]]; then
     echo "ERROR: could not parse a job id from qsub output: '$out'" >&2
+    echo "       qsub may still have created that job -- check: qstat -u \$USER" >&2
     return 1
   fi
   echo "$id"
