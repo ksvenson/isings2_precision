@@ -4974,3 +4974,62 @@ asserted disjoint from every earlier push: [940000, 942880) at defaults.
 Dry-run against a stubbed qsub, and the printed pooling recipe executed
 against a fake 768 run directory (n=4 and 512 linked, n=768 excluded).
 Not submitted.
+
+## 2026-12-04 (cont): fully detached submission; WORKFLOW.md
+
+Per user request: one script that only submits, so the cluster session
+can be closed immediately. `submit_lean_ladder_512_histats.sh` (never yet
+run, so edited in place rather than copied) now submits everything in one
+pass with SGE dependencies and exits in about a second:
+
+```
+prewarm_short (n<=128)  --hold_jid-->  eqarea_short production
+prewarm_long  (n>=192)  --hold_jid-->  eqarea_long  production
+naive_short, naive_long                 (need no mesh cache: start at once)
+```
+
+Splitting the prewarm means the cheap rungs' equal_area production isn't
+held for ~3h behind the n=512 relaxation, and naive no longer waits at all
+(under `-sync y` everything waited for the slowest prewarm).
+
+`-hold_jid` had been avoided (journal 2026-10-04) because it releases a
+held job when the job it waits on ENDS, success or not, so a failed
+prewarm would leave every shard of that rung relaxing the mesh itself.
+Made safe with two task-script changes:
+
+- `lean_harmonic_stats_task.sh`: opt-in `REQUIRE_MESH_CACHE=1` makes a
+  non-naive task exit in milliseconds unless its point's cache is
+  byte-complete (240*n^2+52 bytes). Opt-in, so every older submit script
+  behaves exactly as before. Tested: complete cache -> runs; truncated by
+  24 bytes (one vertex) -> exit 1 in 10 ms; missing -> exit 1; flag unset
+  -> old behaviour (relaxes and writes the cache).
+- `prewarm_mesh_cache_task.sh`: verifies the cache it just wrote and
+  exits nonzero otherwise, so a failed prewarm shows in `qacct`.
+
+Supporting machinery in the submit script, all tested against a stubbed
+`qsub` that returns real `-terse` array ids (`<id>.1-N:1`) and can be made
+to fail on the k-th call:
+- `jobs.txt` in the run directory: every job id, appended (never
+  overwritten), with one header line per submission recording its modes,
+  ladder and seed range.
+- If any qsub fails partway, the script names exactly the job ids already
+  submitted (needed `set -E`: without errtrace the ERR trap never fires
+  inside functions or `$(...)`, which the first version of this missed;
+  verified the report prints exactly once at every failure position).
+- Recovery from one failed prewarm point:
+  `MODES=equal_area LADDER_SHORT="" LADDER_LONG=512 OUT_ROOT_BASE=<run dir>`.
+  `MODES` keeps the successful naive shards from being duplicated, and a
+  submission into an existing run directory starts its seeds where the
+  last recorded range in `jobs.txt` ended. Without that, a one-point rerun
+  would have restarted at 940000 and reused seeds the campaign had already
+  used.
+
+**`WORKFLOW.md`** (new, repo root, linked from the top of CLAUDE.md): an
+accessible step-by-step guide -- one-time setup, running a campaign
+(including which settings are physics vs statistics vs infrastructure,
+and why `N_SHARDS` is the setting for precision), monitoring,
+troubleshooting table, the analysis and plotting commands, a directory
+map and a glossary. Commands in it were executed as written where
+possible here (build, venv, plotting, progress script, the pooling
+snippet verbatim, the qdel recipe); the SGE-specific ones were exercised
+through the stubbed qsub.

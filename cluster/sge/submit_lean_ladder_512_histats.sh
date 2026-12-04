@@ -21,6 +21,10 @@
 #   PE_LONG      4 -> 2. 512 needs ~5.1 GB (1.96 kB/site measured), which
 #                the 512 push ran without any reservation; 2 slots is margin.
 #   seeds        disjoint from every earlier push (see SEED_* below).
+#   submission   FULLY DETACHED (2026-12-04): every job is submitted in
+#                one pass with `-hold_jid` dependencies and the script
+#                exits in about a second -- no `qsub -sync y`, no nohup,
+#                safe to log out immediately. See "Submission" below.
 #
 # WHAT IS DELIBERATELY *NOT* CHANGED: every physics and per-shard
 # statistics parameter (l_max, coupling rule, n_therm, n_traj, n_skip,
@@ -46,6 +50,13 @@ LADDER_SHORT="${LADDER_SHORT-4:6:8:12:16:24:32:48:64:96:128}"
 LADDER_LONG="${LADDER_LONG-192:256:384:512}"
 LADDER_ALL="$(echo "${LADDER_SHORT:+$LADDER_SHORT:}${LADDER_LONG}" | sed 's/^://; s/:$//')"
 
+# Which mesh modes to submit (default both). A recovery that only needs to
+# redo equal_area -- the only mode that depends on a prewarm -- should set
+# MODES=equal_area, so the already-successful naive shards are not
+# duplicated.
+MODES="${MODES:-naive equal_area}"
+want_mode() { [[ " $MODES " == *" $1 "* ]]; }
+
 IFS=':' read -r -a LADDER <<<"$LADDER_ALL"
 N_POINTS=${#LADDER[@]}
 
@@ -67,28 +78,11 @@ JACK_BLOCK_SIZE=1000
 EQUAL_AREA_ITERS=20000
 EQUAL_AREA_STEP=0.3
 
-# Seeds. Every task's seed is SEED_BASE + its 0-based task index, and each
-# arm restarts its index at 0, so arms must be spaced by at least their
-# task count. With N_SHARDS overridable, compute the spacing instead of
-# hard-coding it (the 768 script's fixed +1000 spacing would collide at
-# 96 shards: its short arm alone is 11*96 = 1056 tasks). Then assert that
-# no range overlaps another, or any earlier push's: 768 push used
-# [920000,921352) [921000,921160) [930000,930352) [931000,931160);
-# 512 push [900000,900480) [910000,910480).
-IFS=':' read -r -a _S <<<"$LADDER_SHORT"; IFS=':' read -r -a _L <<<"$LADDER_LONG"
-N_SHORT_TASKS=$(( ${#_S[@]} * N_SHARDS )); N_LONG_TASKS=$(( ${#_L[@]} * N_SHARDS ))
-SEED_NAIVE_SHORT=940000
-SEED_NAIVE_LONG=$(( SEED_NAIVE_SHORT + N_SHORT_TASKS ))
-SEED_EQAREA_SHORT=$(( SEED_NAIVE_LONG + N_LONG_TASKS ))
-SEED_EQAREA_LONG=$(( SEED_EQAREA_SHORT + N_SHORT_TASKS ))
-SEED_END=$(( SEED_EQAREA_LONG + N_LONG_TASKS ))
-if (( SEED_NAIVE_SHORT < 931160 || SEED_END > 2**31 )); then
-  echo "ERROR: seed ranges overlap an earlier push or overflow" >&2; exit 1
-fi
 
 H_RT_SHORT=12:00:00
 H_RT_LONG=48:00:00
 H_RT_PREWARM=12:00:00
+H_RT_PREWARM_SHORT=2:00:00
 PE_LONG=2
 
 # Output directory. A NEW run is stamped with today's date; a SKIP_PREWARM
@@ -125,6 +119,41 @@ MESH_CACHE_DIR="$OUT_ROOT_BASE/mesh_cache"
 mkdir -p "$OUT_ROOT_NAIVE" "$OUT_ROOT_EQAREA" "$MESH_CACHE_DIR" \
          "${OUT_ROOT_BASE}_naive_logs" "${OUT_ROOT_BASE}_eqarea_logs"
 
+# Seeds. Every task's seed is SEED_BASE + its 0-based task index, and each
+# arm restarts its index at 0, so arms must be spaced by at least their
+# task count. With N_SHARDS overridable, compute the spacing instead of
+# hard-coding it (the 768 script's fixed +1000 spacing would collide at
+# 96 shards: its short arm alone is 11*96 = 1056 tasks).
+#
+# A rerun INTO AN EXISTING campaign directory (e.g. one failed mesh size,
+# resubmitted with OUT_ROOT_BASE=<that dir>) must not reuse the first
+# submission's seeds. Each submission records its seed range in jobs.txt;
+# a later one starts where the last recorded range ended.
+#
+# Then assert no range overlaps an earlier push: 768 push used
+# [920000,921352) [921000,921160) [930000,930352) [931000,931160);
+# 512 push [900000,900480) [910000,910480).
+JOBS_FILE="$OUT_ROOT_BASE/jobs.txt"
+IFS=':' read -r -a _S <<<"$LADDER_SHORT"; IFS=':' read -r -a _L <<<"$LADDER_LONG"
+[[ -z "$LADDER_SHORT" ]] && _S=(); [[ -z "$LADDER_LONG" ]] && _L=()
+N_SHORT_TASKS=$(( ${#_S[@]} * N_SHARDS )); N_LONG_TASKS=$(( ${#_L[@]} * N_SHARDS ))
+SEED_START=940000
+if [[ -f "$JOBS_FILE" ]]; then
+  PRIOR_END=$(sed -nE 's/^# .*seeds \[[0-9]+,([0-9]+)\).*/\1/p' "$JOBS_FILE" | sort -n | tail -1)
+  if [[ -n "$PRIOR_END" ]]; then
+    SEED_START=$PRIOR_END
+    echo "existing campaign dir: seeds continue from $SEED_START (after earlier submissions)"
+  fi
+fi
+SEED_NAIVE_SHORT=$SEED_START
+SEED_NAIVE_LONG=$(( SEED_NAIVE_SHORT + N_SHORT_TASKS ))
+SEED_EQAREA_SHORT=$(( SEED_NAIVE_LONG + N_LONG_TASKS ))
+SEED_EQAREA_LONG=$(( SEED_EQAREA_SHORT + N_SHORT_TASKS ))
+SEED_END=$(( SEED_EQAREA_LONG + N_LONG_TASKS ))
+if (( SEED_NAIVE_SHORT < 931160 || SEED_END > 2**31 )); then
+  echo "ERROR: seed ranges overlap an earlier push or overflow" >&2; exit 1
+fi
+
 SIM_SHA=$(sha256sum "$ROOT/bin/lean_harmonic_stats" | cut -d' ' -f1)
 # A recovery re-run must not overwrite the original manifest -- that file is
 # this push's provenance record, and the rerun's timestamp/sha would silently
@@ -158,126 +187,179 @@ test -x "$ROOT/bin/lean_harmonic_stats" || { echo "ERROR: build bin/lean_harmoni
 test -x "$ROOT/bin/ising_s2_crit"       || { echo "ERROR: run cluster/build.sh first" >&2; exit 1; }
 
 # ---------------------------------------------------------------
-# step 1: prewarm the equal_area mesh cache, serially per point
+# Submission. EVERYTHING goes to the scheduler in one pass and this script
+# exits within seconds -- no `qsub -sync y`, no waiting, nothing to keep
+# alive in the background. Once it returns you can log out: every job
+# belongs to SGE, not to your shell.
+#
+# Ordering is expressed to SGE instead of enforced by this script:
+#
+#   prewarm_short (n<=128)  --hold-->  eqarea_short production
+#   prewarm_long  (n>=192)  --hold-->  eqarea_long  production
+#   naive_short, naive_long           (no mesh cache needed: start at once)
+#
+# Two prewarm arrays instead of one so the cheap rungs' equal_area
+# production is not held for hours behind the n=512 relaxation.
+#
+# Why this is safe now when it was avoided before: `-hold_jid` releases a
+# held job when the job it waits on ENDS, even if that job FAILED. So the
+# equal_area arms run with REQUIRE_MESH_CACHE=1, which makes each task
+# check its ladder point's cache is byte-complete and exit in milliseconds
+# if not (lean_harmonic_stats_task.sh), and the prewarm task verifies its
+# own output so a failure shows up as a nonzero exit_status in qacct
+# (prewarm_mesh_cache_task.sh). A failed prewarm therefore costs a few
+# seconds of failed tasks and a clear log line, never hours of shards
+# racing to relax the same mesh.
+#
+# Recovery if a prewarm point fails: fix the cause, then redo just that
+# point's equal_area work in the SAME campaign directory, e.g. for n=512:
+#   MODES=equal_area LADDER_SHORT="" LADDER_LONG=512 \
+#   OUT_ROOT_BASE=campaign_runs/lean_ladder_512_histats_<date> \
+#   bash cluster/sge/submit_lean_ladder_512_histats.sh
+# MODES=equal_area leaves the (successful) naive shards alone; seeds
+# automatically continue past the earlier submission (see Seeds above).
+#
+# SKIP_PREWARM=1 still means "the caches already exist; submit production
+# only": no prewarm jobs, no holds, and the caches are verified here first.
 # ---------------------------------------------------------------
-# Without this, the 32 shards of a given (n_refine, equal_area) point all
-# relax the same mesh from cold at once and race to write the same cache
-# file. `-sync y` is used here deliberately: CLAUDE.md's "prefer detached
-# qsub" rule is about *production* arrays, and the whole point of this
-# step is that production must not start until it lands. Per that same
-# convention, the -sync y return is NOT trusted on its own -- the explicit
-# file check below is the real gate.
-# RECOVERY PATH -- set SKIP_PREWARM=1 to jump straight to step 2.
-#
-# `-sync y` blocks this script until the whole prewarm array finishes,
-# which at this ladder's top rung is HOURS (the n_refine=512 relaxation is
-# 64x the work of n_refine=64, ~2.7h on SCC; measured 2026-10-04). If the login session
-# running this script dies in the meantime, the prewarm array survives --
-# it belongs to SGE, not to your shell -- but the production arrays never
-# get submitted, because the script that submits them is gone.
-#
-# Do NOT just re-run this script in that situation: it would submit a
-# SECOND prewarm array racing the first one on the same cache files, which
-# is the exact race the prewarm exists to prevent. Instead, once the
-# original prewarm array has finished, re-run with:
-#
-#     SKIP_PREWARM=1 bash cluster/sge/submit_lean_ladder_512_histats.sh
-#
-# which skips the qsub but still runs the cache verification below -- that
-# check, not the -sync return, was always the real gate.
-if [[ "${SKIP_PREWARM:-0}" == "1" ]]; then
-  echo "=== step 1: SKIPPED (SKIP_PREWARM=1) -- verifying existing cache ==="
-else
-  echo "=== step 1: prewarm equal_area mesh cache ($N_POINTS points) ==="
-  echo "    NOTE: this blocks for hours at this ladder's top rung. If this"
-  echo "    shell may not survive that, see SKIP_PREWARM in this script."
-  PREWARM_JOB=$(qsub -terse \
-    -P qfe -N s2prec_ladder512hs_prewarm -j y -o "$OUT_ROOT_BASE/" \
-    -sync y -t "1-$N_POINTS" -l h_rt=$H_RT_PREWARM -pe omp $PE_LONG \
-    -v ROOT="$ROOT",LADDER_CSV="$LADDER_ALL",L_MAX="$L_MAX",EQUAL_AREA_ITERS="$EQUAL_AREA_ITERS",EQUAL_AREA_STEP="$EQUAL_AREA_STEP",MESH_CACHE_DIR="$MESH_CACHE_DIR",MESH_MODE=equal_area \
-    "$ROOT/cluster/sge/prewarm_mesh_cache_task.sh")
-  echo "prewarm returned: $PREWARM_JOB"
-fi
-
-# Verify EXACT file size, not just non-emptiness. S2.h's WritePositions
-# writes an int32 n_sites header followed by n_sites * Vec3 (3 doubles),
-# so a complete cache for q=5 is exactly 4 + 24*(10*n^2+2) = 240*n^2 + 52
-# bytes (verified against real cache files at n_refine=4/8/16).
-#
-# This matters because a prewarm task killed mid-fwrite -- by a walltime
-# limit, or by a qdel -- leaves a TRUNCATED cache file. A `-s` test passes
-# it, but ReadPositions correctly rejects it at runtime as a cache miss,
-# at which point all 32 shards of that ladder point relax the mesh from
-# cold simultaneously and race to rewrite the same file. That is precisely
-# the failure the prewarm stage exists to prevent, so it must be caught
-# here rather than discovered in production.
 STEP_FMT=$(printf '%.3f' "$EQUAL_AREA_STEP")
-MISSING=0
-for n in "${LADDER[@]}"; do
-  f="$MESH_CACHE_DIR/q5k${n}_eqarea_step${STEP_FMT}.dat"
-  want=$((240 * n * n + 52))
-  if [[ ! -f "$f" ]]; then
-    echo "ERROR: missing mesh cache for n_refine=$n ($f)" >&2
-    MISSING=1
-  else
-    got=$(stat -c%s "$f" 2>/dev/null || echo 0)
-    if [[ "$got" != "$want" ]]; then
-      echo "ERROR: TRUNCATED mesh cache for n_refine=$n: $got bytes, expected $want" >&2
-      echo "       ($f -- delete it and re-run the prewarm for this point)" >&2
-      MISSING=1
-    fi
-  fi
-done
-if (( MISSING )); then
-  echo "ERROR: prewarm incomplete -- NOT submitting production." >&2
-  echo "       Inspect $OUT_ROOT_BASE/s2prec_ladder512hs_prewarm.o* ." >&2
-  echo "       If the prewarm array is still running, wait for it and then use" >&2
-  echo "       SKIP_PREWARM=1 bash \$0  -- do NOT re-run this script as-is," >&2
-  echo "       which would submit a second prewarm array racing the first." >&2
-  exit 1
-fi
-echo "all $N_POINTS cache files verified present and byte-complete"
+SUBMITTED=()
 
-# ---------------------------------------------------------------
-# step 2: production arrays (4 total: {short,long} x {naive,eqarea})
-# ---------------------------------------------------------------
-submit_arm() {
-  local name=$1 ladder_csv=$2 out_root=$3 logdir=$4 h_rt=$5 pe=$6 seed_base=$7 mesh_mode=$8
-  [[ -z "$ladder_csv" ]] && { echo "skipping $name (empty ladder)"; return; }
+# If any qsub after the first one fails, the jobs already submitted keep
+# running. Say exactly which ones, so they can be qdel'd before retrying.
+ERR_REPORTED=0
+on_error() {
+  # set -E (below) makes this fire inside functions and $(...) too, so it
+  # can trigger at several nesting levels for one failure. Report once,
+  # from the top-level shell, which is where SUBMITTED is authoritative.
+  (( BASH_SUBSHELL == 0 && ERR_REPORTED == 0 )) || return 0
+  ERR_REPORTED=1
+  echo >&2
+  echo "ERROR: submission failed partway." >&2
+  if ((${#SUBMITTED[@]})); then
+    echo "       Already submitted (qdel these before retrying): ${SUBMITTED[*]}" >&2
+  else
+    echo "       Nothing was submitted." >&2
+  fi
+}
+set -E   # without errtrace, the ERR trap never fires inside functions or \$(...)
+trap on_error ERR
+
+# qsub -terse prints "1234567" (single job) or "1234567.1-16:1" (array);
+# keep only the numeric job id, and refuse anything else.
+qsub_id() {
+  local out id
+  out=$(qsub -terse "$@")
+  id="${out%%.*}"
+  if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: could not parse a job id from qsub output: '$out'" >&2
+    return 1
+  fi
+  echo "$id"
+}
+
+record() {  # name id  -> remember for jobs.txt and for on_error
+  SUBMITTED+=("$2")
+  printf '%-34s %s\n' "$1" "$2" >> "$JOBS_FILE"
+}
+
+cache_complete() {  # n -> success iff the equal_area cache is byte-complete
+  local f="$MESH_CACHE_DIR/q5k${1}_eqarea_step${STEP_FMT}.dat"
+  [[ "$(stat -c%s "$f" 2>/dev/null || echo 0)" == "$((240 * $1 * $1 + 52))" ]]
+}
+
+submit_prewarm() {  # name ladder_csv h_rt pe  -> echoes job id ("" if ladder empty)
+  local name=$1 ladder_csv=$2 h_rt=$3 pe=$4
+  [[ -z "$ladder_csv" ]] && return 0
+  local n; IFS=':' read -r -a arr <<<"$ladder_csv"; n=${#arr[@]}
+  local pe_args=(); [[ -n "$pe" ]] && pe_args=(-pe omp "$pe")
+  qsub_id -P qfe -N "$name" -j y -o "$OUT_ROOT_BASE/" \
+    -t "1-$n" -l h_rt="$h_rt" "${pe_args[@]}" \
+    -v ROOT="$ROOT",LADDER_CSV="$ladder_csv",L_MAX="$L_MAX",EQUAL_AREA_ITERS="$EQUAL_AREA_ITERS",EQUAL_AREA_STEP="$EQUAL_AREA_STEP",MESH_CACHE_DIR="$MESH_CACHE_DIR",MESH_MODE=equal_area \
+    "$ROOT/cluster/sge/prewarm_mesh_cache_task.sh"
+}
+
+submit_arm() {  # name ladder out logdir h_rt pe seed_base mesh_mode hold_jid
+  local name=$1 ladder_csv=$2 out_root=$3 logdir=$4 h_rt=$5 pe=$6 seed_base=$7 mesh_mode=$8 hold=${9:-}
+  [[ -z "$ladder_csv" ]] && { echo "  skipping $name (empty ladder)"; return 0; }
   local n_points n_tasks
   IFS=':' read -r -a arr <<<"$ladder_csv"
   n_points=${#arr[@]}
   n_tasks=$((n_points * N_SHARDS))
 
-  local pe_args=()
-  [[ -n "$pe" ]] && pe_args=(-pe omp "$pe")
+  local extra=()
+  [[ -n "$pe" ]] && extra+=(-pe omp "$pe")
+  [[ -n "$hold" ]] && extra+=(-hold_jid "$hold")
 
   local vars="ROOT=$ROOT,LADDER_CSV=$ladder_csv,N_SHARDS=$N_SHARDS,OUT_ROOT=$out_root"
   vars+=",L_MAX=$L_MAX,COUPLING_RULE=$COUPLING_RULE,N_THERM=$N_THERM,N_TRAJ=$N_TRAJ"
   vars+=",N_SKIP=$N_SKIP,N_WOLFF=$N_WOLFF,N_METROPOLIS=$N_METROPOLIS"
   vars+=",JACK_BLOCK_SIZE=$JACK_BLOCK_SIZE,SEED_BASE=$seed_base,MESH_MODE=$mesh_mode"
   if [[ "$mesh_mode" != naive ]]; then
-    vars+=",EQUAL_AREA_ITERS=$EQUAL_AREA_ITERS,EQUAL_AREA_STEP=$EQUAL_AREA_STEP,MESH_CACHE_DIR=$MESH_CACHE_DIR"
+    vars+=",EQUAL_AREA_ITERS=$EQUAL_AREA_ITERS,EQUAL_AREA_STEP=$EQUAL_AREA_STEP"
+    vars+=",MESH_CACHE_DIR=$MESH_CACHE_DIR,REQUIRE_MESH_CACHE=1"
   fi
 
-  echo "submitting $name: $n_points points x $N_SHARDS shards = $n_tasks tasks, h_rt=$h_rt ${pe:+-pe omp $pe}"
-  qsub -P qfe -N "$name" -j y -o "$logdir/" \
-    -t "1-$n_tasks" -l h_rt="$h_rt" "${pe_args[@]}" \
+  local id
+  id=$(qsub_id -P qfe -N "$name" -j y -o "$logdir/" \
+    -t "1-$n_tasks" -l h_rt="$h_rt" "${extra[@]}" \
     -v "$vars" \
-    "$ROOT/cluster/sge/lean_harmonic_stats_task.sh"
+    "$ROOT/cluster/sge/lean_harmonic_stats_task.sh")
+  record "$name" "$id"
+  printf '  %-34s job %-9s %4d pts x %d shards = %5d tasks  h_rt=%s%s%s\n' \
+    "$name" "$id" "$n_points" "$N_SHARDS" "$n_tasks" "$h_rt" \
+    "${pe:+  -pe omp $pe}" "${hold:+  (held until job $hold ends)}"
 }
 
-echo "=== step 2: submit production arrays ==="
-submit_arm s2prec_ladder512hs_naive_short  "$LADDER_SHORT" "$OUT_ROOT_NAIVE"  "${OUT_ROOT_BASE}_naive_logs"  "$H_RT_SHORT" ""        $SEED_NAIVE_SHORT  naive
-submit_arm s2prec_ladder512hs_naive_long   "$LADDER_LONG"  "$OUT_ROOT_NAIVE"  "${OUT_ROOT_BASE}_naive_logs"  "$H_RT_LONG"  "$PE_LONG" $SEED_NAIVE_LONG   naive
-submit_arm s2prec_ladder512hs_eqarea_short "$LADDER_SHORT" "$OUT_ROOT_EQAREA" "${OUT_ROOT_BASE}_eqarea_logs" "$H_RT_SHORT" ""        $SEED_EQAREA_SHORT equal_area
-submit_arm s2prec_ladder512hs_eqarea_long  "$LADDER_LONG"  "$OUT_ROOT_EQAREA" "${OUT_ROOT_BASE}_eqarea_logs" "$H_RT_LONG"  "$PE_LONG" $SEED_EQAREA_LONG  equal_area
+# Append, never truncate: a rerun into this directory must keep the
+# earlier submissions' job ids (and the seed ranges read above).
+printf '# %s  modes=[%s] short=[%s] long=[%s] shards=%s  seeds [%s,%s)\n' \
+  "$(date '+%F %T')" "$MODES" "$LADDER_SHORT" "$LADDER_LONG" "$N_SHARDS" \
+  "$SEED_START" "$SEED_END" >> "$JOBS_FILE" 2>/dev/null || JOBS_FILE=/dev/null
+HOLD_SHORT=""; HOLD_LONG=""
+
+if [[ "${SKIP_PREWARM:-0}" == "1" ]] && want_mode equal_area; then
+  echo "=== prewarm: SKIPPED (SKIP_PREWARM=1) -- verifying existing caches ==="
+  MISSING=()
+  for n in "${LADDER[@]}"; do cache_complete "$n" || MISSING+=("$n"); done
+  if ((${#MISSING[@]})); then
+    echo "ERROR: mesh cache missing or incomplete for n_refine: ${MISSING[*]}" >&2
+    echo "       (in $MESH_CACHE_DIR). Nothing submitted." >&2
+    trap - ERR; exit 1
+  fi
+  echo "  all $N_POINTS caches verified byte-complete"
+elif ! want_mode equal_area; then
+  echo "=== prewarm: not needed (MODES=$MODES has no equal_area) ==="
+else
+  echo "=== submitting prewarm (equal_area mesh relaxation) ==="
+  HOLD_SHORT=$(submit_prewarm s2prec_ladder512hs_prewarm_short "$LADDER_SHORT" "$H_RT_PREWARM_SHORT" "")
+  [[ -n "$HOLD_SHORT" ]] && { record s2prec_ladder512hs_prewarm_short "$HOLD_SHORT"; echo "  prewarm_short (n<=128)  job $HOLD_SHORT"; }
+  HOLD_LONG=$(submit_prewarm s2prec_ladder512hs_prewarm_long "$LADDER_LONG" "$H_RT_PREWARM" "$PE_LONG")
+  [[ -n "$HOLD_LONG" ]] && { record s2prec_ladder512hs_prewarm_long "$HOLD_LONG"; echo "  prewarm_long  (n>=192)  job $HOLD_LONG"; }
+fi
+
+echo "=== submitting production ==="
+# An arm whose mode is not in MODES gets an empty ladder, which submit_arm skips.
+LADDER_SHORT_N=""; LADDER_LONG_N=""; LADDER_SHORT_E=""; LADDER_LONG_E=""
+if want_mode naive;      then LADDER_SHORT_N=$LADDER_SHORT; LADDER_LONG_N=$LADDER_LONG; fi
+if want_mode equal_area; then LADDER_SHORT_E=$LADDER_SHORT; LADDER_LONG_E=$LADDER_LONG; fi
+submit_arm s2prec_ladder512hs_naive_short  "$LADDER_SHORT_N" "$OUT_ROOT_NAIVE"  "${OUT_ROOT_BASE}_naive_logs"  "$H_RT_SHORT" ""        $SEED_NAIVE_SHORT  naive
+submit_arm s2prec_ladder512hs_naive_long   "$LADDER_LONG_N"  "$OUT_ROOT_NAIVE"  "${OUT_ROOT_BASE}_naive_logs"  "$H_RT_LONG"  "$PE_LONG" $SEED_NAIVE_LONG   naive
+submit_arm s2prec_ladder512hs_eqarea_short "$LADDER_SHORT_E" "$OUT_ROOT_EQAREA" "${OUT_ROOT_BASE}_eqarea_logs" "$H_RT_SHORT" ""        $SEED_EQAREA_SHORT equal_area "$HOLD_SHORT"
+submit_arm s2prec_ladder512hs_eqarea_long  "$LADDER_LONG_E"  "$OUT_ROOT_EQAREA" "${OUT_ROOT_BASE}_eqarea_logs" "$H_RT_LONG"  "$PE_LONG" $SEED_EQAREA_LONG  equal_area "$HOLD_LONG"
+trap - ERR
 
 cat <<EOF
 
-submitted (detached) -- track with:
-  qstat -u \$USER | grep s2prec_ladder512hs
-  qacct -j <jobid> | grep -c 'exit_status  0'
+All jobs are with the scheduler. You can log out now; nothing depends on
+this shell. Job ids are saved in $JOBS_FILE
+
+track with:
+  bash cluster/sge/job_progress.sh $OUT_ROOT_BASE $N_SHARDS
+  qstat -u \$USER -g d                          # every task, with its state
+  qacct -j <jobid> | grep -c 'exit_status  0'   # after an array finishes
+cancel everything from this push:
+  qdel \$(awk '!/^#/{print \$2}' $JOBS_FILE)
 
 once complete:
   # 1. sanity-check shard counts (expect $N_SHARDS files per rung per mode, before pooling)

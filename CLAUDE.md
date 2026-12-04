@@ -2,6 +2,10 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**New to the project, or just want the commands?** `WORKFLOW.md` is the
+step-by-step guide: one-time setup, running a campaign, and making the
+plots, written for someone who doesn't know the code.
+
 ## What this is
 
 A high-precision cluster campaign to verify spherical symmetry and extract
@@ -346,8 +350,15 @@ internal verification.**
   that push's ladder/`l_max`/stats/mesh_mode/`jack_block_size`/`h_rt` and
   writing a `manifest.json` (ladder, stats, coupling rule, mesh mode,
   simulator sha256) into `campaign_runs/<job_tag>/` before submitting.
-  Non-`naive` pushes run the prewarm array first (`qsub -sync y`) and
-  verify every cache file exists before submitting production. **Copy an
+  Non-`naive` pushes prewarm the mesh cache before production. Older
+  scripts do it by blocking on `qsub -sync y`; **use
+  `submit_lean_ladder_512_histats.sh` as the template for new pushes**: it
+  submits prewarm and production in one pass, holding equal_area
+  production with `-hold_jid`, and exits in about a second (safe to log
+  out). That is safe only because its production tasks run with
+  `REQUIRE_MESH_CACHE=1`, which fails a task in milliseconds if its cache
+  is not byte-complete (`-hold_jid` releases even when the prewarm
+  failed), and the prewarm task verifies its own output. **Copy an
   existing `submit_<name>.sh` as the template for a new push rather than
   editing one in place** — keeps the config that produced a given
   `campaign_runs/<job_tag>/` reconstructible from git history.

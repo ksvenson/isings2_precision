@@ -50,6 +50,43 @@ if [[ "$MESH_MODE" != "naive" ]]; then
   fi
 fi
 
+# REQUIRE_MESH_CACHE=1 (opt-in, added 2026-12-04): refuse to run unless the
+# prewarmed mesh cache for this ladder point is present and byte-complete.
+#
+# Without this, a missing or truncated cache is a silent cache MISS: the
+# driver relaxes the mesh itself -- hours at large n_refine -- and every
+# shard of the point does so at once, racing to rewrite the same cache
+# file. That is the failure the prewarm stage exists to prevent. Submit
+# scripts that start production with `-hold_jid <prewarm>` (rather than
+# blocking on `qsub -sync y`) set this, because `-hold_jid` releases this
+# task when the prewarm job ENDS, whether or not it succeeded. With the
+# check, a failed prewarm costs seconds per task and a clear log line,
+# instead of hours of duplicated relaxation.
+#
+# Expected size: S2.h WritePositions writes an int32 n_sites header plus
+# n_sites * 3 doubles; for q=5, n_sites = 10*n^2 + 2, so the file is
+# 4 + 24*(10*n^2 + 2) = 240*n^2 + 52 bytes (verified 2026-10-04).
+if [[ "${REQUIRE_MESH_CACHE:-0}" == "1" && "$MESH_MODE" != "naive" ]]; then
+  case "$MESH_MODE" in
+    equal_area) SUFFIX=_eqarea ;;
+    equal_rp)   SUFFIX=_eqrp ;;
+    *) echo "ERROR: REQUIRE_MESH_CACHE set for unknown mesh_mode $MESH_MODE" >&2; exit 1 ;;
+  esac
+  : "${MESH_CACHE_DIR:?REQUIRE_MESH_CACHE=1 needs MESH_CACHE_DIR}"
+  CACHE="$MESH_CACHE_DIR/q5k${NREFINE}${SUFFIX}_step$(printf '%.3f' "${EQUAL_AREA_STEP:-0.3}").dat"
+  WANT=$((240 * NREFINE * NREFINE + 52))
+  GOT=$(stat -c%s "$CACHE" 2>/dev/null || echo 0)
+  if [[ "$GOT" != "$WANT" ]]; then
+    echo "ERROR: mesh cache for n_refine=$NREFINE is missing or incomplete" >&2
+    echo "       $CACHE: $GOT bytes, expected $WANT" >&2
+    echo "       The prewarm job for this point failed or was killed. Not relaxing" >&2
+    echo "       the mesh here (every shard would do it at once). Re-run the prewarm" >&2
+    echo "       for this point, then resubmit this point's production." >&2
+    exit 1
+  fi
+  echo "mesh cache verified: $CACHE ($GOT bytes)"
+fi
+
 "$EXE" --q 5 --n_refine "$NREFINE" --l_max "$L_MAX" \
   --coupling_rule "$COUPLING_RULE" --data_dir "$OUT_ROOT" \
   --n_therm "$N_THERM" --n_traj "$N_TRAJ" --n_skip "$N_SKIP" \

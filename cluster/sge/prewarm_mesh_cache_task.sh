@@ -45,4 +45,17 @@ echo "task=$SGE_TASK_ID n_refine=$NREFINE mesh_mode=$MESH_MODE prewarming $MESH_
   --seed 1 --jack_block_size 1
 
 rm -rf "$SCRATCH_DIR"
-echo "task=$SGE_TASK_ID n_refine=$NREFINE done"
+
+# Verify our own output (added 2026-12-04). The driver can exit 0 without
+# having written a complete cache (e.g. a full disk); checking here makes
+# a failed prewarm show up as a nonzero exit_status in qacct, instead of
+# only being discovered when production starts. Size formula: see
+# lean_harmonic_stats_task.sh's REQUIRE_MESH_CACHE block.
+CACHE="$MESH_CACHE_DIR/q5k${NREFINE}${RUN_ID_SUFFIX}_step$(printf '%.3f' "$EQUAL_AREA_STEP").dat"
+WANT=$((240 * NREFINE * NREFINE + 52))
+GOT=$(stat -c%s "$CACHE" 2>/dev/null || echo 0)
+if [[ "$GOT" != "$WANT" ]]; then
+  echo "ERROR: prewarm finished but $CACHE is $GOT bytes, expected $WANT" >&2
+  exit 1
+fi
+echo "task=$SGE_TASK_ID n_refine=$NREFINE done ($CACHE verified, $GOT bytes)"
