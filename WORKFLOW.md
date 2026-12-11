@@ -239,9 +239,9 @@ these, roughly in the order you'll notice them:
    (the preview shows the total). Check the project quota before a very
    large campaign.
 3. **Analysis time.** Grows linearly with the number of jackknife blocks,
-   about 1.4 ms per block per mesh size and type (measured): roughly 5 s
-   per size at 96 shards, 1 min at 1000. A full 15-size, two-type figure
-   takes ~2 min at 96 shards.
+   about 1.7 ms per block per mesh size and type (measured, including the
+   bias correction): roughly 6 s per size at 96 shards, 1 min at 1000. A
+   full 15-size, two-type figure takes ~3 min at 96 shards.
 4. **Array size.** One task array can't exceed the scheduler's limit:
    75,000 by default in SGE; `qconf -sconf | grep max_aj` shows SCC's. The
    preview warns if you'd exceed it, which takes thousands of shards.
@@ -290,7 +290,7 @@ This writes into `$R/plots/`:
 | File | Shows |
 |---|---|
 | `mesh_compare_kappa2_r_vs_invL.png` | The main symmetry diagnostic κ₂,ᵣ vs 1/(mesh size), naive vs equal_area, one panel per harmonic level `l = 3…8` |
-| `mesh_compare_kappa2_r_bc_vs_invL.png` | The same, **bias-corrected**. Use this one to judge whether κ₂,ᵣ is zero. The uncorrected version is pushed upward by a statistical bias of about (2l+2)/N (`journal.md`, 2026-12-04) |
+| `mesh_compare_kappa{2,3,4}_r_bc_vs_invL.png` | The same diagnostics, **bias-corrected**. Use these to judge whether a cumulant is zero. Uncorrected, κ₂,ᵣ is pushed up by about (2l+2)/N and κ₄,ᵣ down by about 1.5 error bars, at every N (`journal.md`, 2026-12-04 and 2026-12-11) |
 | `mesh_compare_R_l_…`, `…kappa3_r…`, `…kappa4_r…` | Related diagnostics |
 | `mesh_compare_scalar_vs_invL.png` | Δσ (should approach 1/8) and the Binder cumulant |
 | `mesh_compare_ratio_all_metrics_vs_invL.png` | naive ÷ equal_area for each diagnostic |
@@ -402,7 +402,9 @@ leave-one-out values also give the bias correction.
 the eigenvalues of each harmonic level's correlation matrix are. It is
 exactly zero for a perfectly spherically symmetric system.
 
-**Bias floor.** Statistical noise always makes the raw κ₂,ᵣ come out
-slightly positive, by about (2l+2)/N for N measurements, even when the
-true value is zero. Use the bias-corrected values (`--bias_corrected`) to
-judge whether κ₂,ᵣ is really nonzero.
+**Bias floor.** The cumulants are nonlinear in the measured matrix, so
+statistical noise shifts them even when the true value is zero: raw κ₂,ᵣ
+comes out high by about (2l+2)/N for N measurements, and raw κ₄,ᵣ low by
+about 1.5 error bars. Neither shrinks relative to its error bar as N
+grows. Use the bias-corrected values (`--bias_corrected`) to judge
+whether a cumulant is really nonzero.

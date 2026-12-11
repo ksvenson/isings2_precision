@@ -5118,3 +5118,76 @@ recovery table, what limits a large N_SHARDS, deleting a campaign).
 Analysis-time claim measured rather than guessed: linear, ~1.35 ms per
 jackknife block per mesh size per mode (1.7 s / 4.5 s / 12.1 s at 32 / 96
 / 256 shards of 35 blocks); a default shard file is 788 KB.
+
+## 2026-12-11 (cont): bias correction extended to kappa3_r and kappa4_r --
+## needs a SECOND-order jackknife; kappa2_r_bc switched to it too
+
+Per user request. The first-order jackknife used for kappa2_r_bc
+(2026-12-04) is the wrong tool for kappa3/kappa4, so this is not a copy
+of it.
+
+**Why the bias scales differently.** E[kappa_hat] = kappa + a/N + b/N^2.
+The a/N coefficient comes from second derivatives with respect to the
+matrix. At exact symmetry (degenerate spectrum) kappa3 and kappa4 are
+cubic and quartic in the eigenvalue deviations, so a = 0 there and the
+null bias is b/N^2 (random-matrix analogue: Marchenko-Pastur skewness
+~gamma^2, excess kurtosis ~ -gamma^2, gamma = d/N). Away from the null, a
+is proportional to the true splitting, so an a/N term appears.
+
+**Measured** (Gaussian, d=7, 3000 trials/row; bias in units of one
+estimate's error bar):
+
+```
+            raw bias          error bar      raw bias / error bar     first-order jackknife
+kappa2      ~1/N              ~1/N           +3.7 at every N          removes it
+kappa3      ~1/N^2 (null)     ~1/N^1.5       0.44 -> 0.11 (~N^-1/2)   flips sign (null); removes a/N off-null
+kappa4      ~1/N^2 (null)     ~1/N^2         -1.5 at every N          FLIPS SIGN: +1.6
+```
+
+kappa4 is in the same trap kappa2 was: its bias never shrinks relative to
+its error bar. The first-order correction cancels only a/N and leaves
+-b/N^2 * B/(B-1), i.e. moves the bias to the other side.
+
+**Fix: second-order jackknife** (Schucany, Gray & Owen 1971):
+Richardson extrapolation in 1/n through the full data, the mean of the
+leave-one-unit-out subsamples, and the mean of ALL leave-two-units-out
+subsamples, with weights solved from each subsample's actual measurement
+count (so unequal units are fine). Things that did NOT work, and why:
+- leave-one-GROUP-out as the third size (sizes too unevenly spaced):
+  bias removed but error bars inflated 2-7x;
+- a random sample of leave-two pairs instead of all pairs: the large
+  extrapolation weights amplify its sampling noise, 8-36x error bars.
+Units: blocks merged round-robin into at most 64 groups, so the
+leave-two average is over G(G-1)/2 <= 2016 pairs. In simulation 64 groups
+was indistinguishable from using all 240 blocks; 20 groups within a few
+percent.
+
+**Validation.** Gaussian, null and a two-level (T2+G-like) split: bias
+within 0.05 error bars for all three cumulants; error bar unchanged for
+kappa2/kappa3 and ~0.6x the raw one for kappa4 (part of kappa4's scatter
+was the fluctuating bias). Real Ising data (n_refine=16, n_skip=2, 4
+independent runs split into 24-96 disjoint chunks), l=1,2 where every
+cumulant is exactly 0 by symmetry, in units of one chunk's error bar:
+
+```
+  N     chunks   l=1 k2        l=2 k2        l=1 k3        l=2 k3        l=2 k4
+              raw   corr    raw   corr    raw   corr    raw   corr    raw   corr
+ 1000    96   +1.31 -0.04   +2.74 +0.27   +0.01 -0.08   +0.23 +0.08   -1.17 +0.04
+ 2000    48   +1.56 -0.18   +2.35 +0.20   +0.23 +0.15   +0.16 -0.02   -1.11 -0.03
+ 4000    24   +1.48 -0.12   +2.68 +0.23   +0.04 -0.13   -0.02 -0.16   -1.38 +0.00
+```
+
+kappa4's -1.1 to -1.4 error-bar bias is removed. kappa2 at l=2 keeps a
+consistent ~+0.2 (about 90% removed vs 100% in the Gaussian tests;
+roughly 1-2 sigma given the rows share data) -- flagged, not explained.
+
+**Code.** `symmetry_test.py`: `spectral_cumulants_batch` (vectorized,
+agrees with `reduced_spectral_cumulants` to 3e-15) and
+`second_order_bias_corrected`; `analyze_blocks` now returns
+`kappa{2,3,4}_r_bc` (+ `_err`, the raw jackknife errors: right for
+kappa2/kappa3, conservative for kappa4). **`kappa2_r_bc` changed from the
+first-order to the second-order estimator**: identical bias removal and
+error bar for kappa2 in every test, and one method for all three.
+`plot_mesh_compare_full.py --bias_corrected` now writes
+`mesh_compare_kappa{2,3,4}_r_bc_vs_invL.png`. Analysis ~25% slower (5.6 s
+vs 4.5 s per size per mode at 96 shards); WORKFLOW.md updated.

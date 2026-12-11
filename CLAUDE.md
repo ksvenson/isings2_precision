@@ -46,9 +46,12 @@ detail/status, `journal.md` for how each conclusion was reached):
   carries a +(2l+2)/N statistical bias floor, independent of n_refine,
   and equal_area's reported l>=3 values sit on it at all three statistics
   levels on record.** The equal_area "plateau" may therefore be the
-  floor, not physics; naive's l>=3 signal is well above it. Use
-  `kappa2_r_bc` (`plot_mesh_compare_full.py --bias_corrected`) for any
-  claim about whether kappa2_r is zero.
+  floor, not physics; naive's l>=3 signal is well above it. Raw
+  `kappa4_r` is likewise biased (about -1.5 error bars at every N; journal
+  2026-12-11). Use `kappa{2,3,4}_r_bc` (second-order jackknife,
+  `symmetry_test.second_order_bias_corrected`;
+  `plot_mesh_compare_full.py --bias_corrected`) for any claim about
+  whether a cumulant is zero.
 
 ## Relationship to `IsingS2/`
 

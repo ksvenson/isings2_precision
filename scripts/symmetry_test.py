@@ -149,6 +149,81 @@ def reduced_spectral_cumulants(mat):
     return kappa2 / kappa1 ** 2, kappa3 / kappa1 ** 3, kappa4 / kappa1 ** 4
 
 
+def spectral_cumulants_batch(mats):
+    """Vectorized reduced_spectral_cumulants over a stack of Hermitian
+    matrices (K, d, d) -> (K, 3) array of (kappa2_r, kappa3_r, kappa4_r).
+    Uses eigenvalues rather than traces; agrees with the trace-based
+    function to ~1e-15 (checked 2026-12-11)."""
+    lam = np.linalg.eigvalsh(mats)
+    p1, p2, p3, p4 = (np.mean(lam ** k, axis=-1) for k in (1, 2, 3, 4))
+    mu2 = p2 - p1 ** 2
+    mu3 = p3 - 3 * p1 * p2 + 2 * p1 ** 3
+    mu4 = p4 - 4 * p1 * p3 + 6 * p1 ** 2 * p2 - 3 * p1 ** 4
+    return np.stack([mu2 / p1 ** 2, mu3 / p1 ** 3, (mu4 - 3 * mu2 ** 2) / p1 ** 4], axis=-1)
+
+
+def second_order_bias_corrected(block_sums, block_n, max_groups=64):
+    """Bias-corrected (kappa2_r, kappa3_r, kappa4_r) via a second-order
+    jackknife (Schucany, Gray & Owen 1971). journal.md 2026-12-11.
+
+    WHY SECOND ORDER. Each kappa_r is a nonlinear function of the
+    sample-mean matrix, so E[kappa_hat] = kappa + a/N + b/N^2 + ... The
+    usual jackknife cancels a/N but leaves b/N^2 (in fact flips its sign).
+    That is fine for kappa2 (bias is a/N), but at exact symmetry kappa3 and
+    kappa4 have a = 0 -- they are cubic/quartic in the eigenvalue
+    deviations -- so their bias IS the b/N^2 term. For kappa4 that term is
+    ~1.5 error bars at every N (its error bar also scales as 1/N^2), so a
+    first-order correction just moves it to the other side.
+
+    METHOD. Richardson extrapolation in 1/n through three sample sizes:
+    the full data, the mean over leave-one-unit-out subsamples, and the
+    mean over ALL leave-two-units-out subsamples. Weights solve
+      sum w = 1, sum w <1/n> = 0, sum w <1/n^2> = 0
+    using each subsample's actual measurement count, so units need not be
+    equal. All pairs are required: a random sample of pairs looked
+    plausible but the (large) weights amplify its sampling noise 8-36x.
+
+    UNITS. Blocks are merged round-robin into at most max_groups groups
+    (independent blocks -> independent groups). With G groups there are
+    G(G-1)/2 pairs; 64 groups was indistinguishable from using every block
+    in tests, 20 was within a few percent.
+
+    VALIDATED (Gaussian simulation, d=7, null and a 2-level split): bias
+    within 0.05 error bars for all three; error bar unchanged for kappa2
+    and kappa3 and ~0.6x the raw one for kappa4 (part of kappa4's scatter
+    is the fluctuating bias). Also on real Ising data at l=1,2, where the
+    truth is exactly 0.
+
+    block_sums: (B, d, d) per-block summed outer products; block_n: (B,)
+    measurement counts. Returns array (3,) or NaNs if too few blocks.
+    """
+    block_sums = np.asarray(block_sums)
+    block_n = np.asarray(block_n, dtype=float)
+    B = len(block_n)
+    G = min(B, max_groups)
+    if G < 3:
+        return np.full(3, np.nan)
+    g = np.arange(B) % G
+    S = np.array([block_sums[g == i].sum(axis=0) for i in range(G)])
+    n = np.array([block_n[g == i].sum() for i in range(G)])
+    T, N = S.sum(axis=0), n.sum()
+    t0 = spectral_cumulants_batch((T / N)[None])[0]
+    n1 = N - n
+    t1 = spectral_cumulants_batch((T[None] - S) / n1[:, None, None]).mean(axis=0)
+    i, j = np.triu_indices(G, 1)
+    n2 = N - n[i] - n[j]
+    t2 = np.zeros(3)
+    for c in range(0, len(i), 4096):                        # bounded memory
+        sl = slice(c, c + 4096)
+        t2 += spectral_cumulants_batch((T[None] - S[i[sl]] - S[j[sl]]) / n2[sl, None, None]).sum(axis=0)
+    t2 /= len(i)
+    A = np.array([[1.0, 1 / N, 1 / N ** 2],
+                  [1.0, np.mean(1 / n1), np.mean(1 / n1 ** 2)],
+                  [1.0, np.mean(1 / n2), np.mean(1 / n2 ** 2)]])
+    w = np.linalg.solve(A.T, np.array([1.0, 0.0, 0.0]))
+    return w[0] * t0 + w[1] * t1 + w[2] * t2
+
+
 def jackknife_error(theta_full, theta_samples):
     n = len(theta_samples)
     theta_bar = np.mean(theta_samples)
@@ -236,19 +311,17 @@ def analyze_blocks(l_max, blocks, min_blocks_factor=5):
         _, r_err = jackknife_error(r_full, r_jk)
         _, k2_err = jackknife_error(k2_full, k2_jk)
 
-        # Bias-corrected kappa2_r (added 2026-12-04, journal.md same date).
-        # kappa2_r is QUADRATIC in M_l, so sampling noise in the estimated
-        # matrix always ADDS eigenvalue spread: E[k2_full] ~= k2_true +
-        # 2*tau_int*(dim+1)/N. That floor is independent of n_refine (it
-        # depends only on the measurement count N, which production holds
-        # fixed per ladder point), so it shows up as a resolution-independent
-        # "plateau". Verified on real Ising data at l=1,2, where the truth is
-        # exactly 0 by icosahedral symmetry: raw values sat 4-35 sigma above
-        # zero, and this correction returned them to 0 within ~1 sigma at
-        # every N tested. Standard delete-one jackknife bias correction,
-        # removing the O(1/N) term; blocks must be >> tau_int (they are).
-        # k2_err is reused as its error: correct to leading order.
-        k2_bc = n_blocks * k2_full - (n_blocks - 1) * np.mean(k2_jk)
+        # Bias-corrected kappa2_r/kappa3_r/kappa4_r (second-order jackknife,
+        # see second_order_bias_corrected; journal.md 2026-12-04, 2026-12-11).
+        # kappa_r is nonlinear in M_l, so sampling noise biases it: kappa2 by
+        # ~(2l+2)/N (same order as its error bar, at every N -- the
+        # resolution-independent "floor"), kappa4 by ~1.5 error bars at every
+        # N. Validated on real Ising data at l=1,2, where the truth is 0.
+        # Errors: the raw jackknife errors are reused -- right for kappa2 and
+        # kappa3, conservative for kappa4 (its corrected scatter is ~0.6x).
+        blk_mats = np.array([hermitian_matrix(l, {p: blk["sum"][(l,) + p] for p in pairs})
+                             for blk in blocks])
+        k2_bc, k3_bc, k4_bc = second_order_bias_corrected(blk_mats, [blk["n"] for blk in blocks])
         _, k3_err = jackknife_error(k3_full, k3_jk)
         _, k4_err = jackknife_error(k4_full, k4_jk)
 
@@ -256,9 +329,9 @@ def analyze_blocks(l_max, blocks, min_blocks_factor=5):
         # moments -- below that, report as unavailable rather than a
         # numerically noisy near-zero.
         if dim < 3:
-            k3_full = k3_err = None
+            k3_full = k3_err = k3_bc = None
         if dim < 4:
-            k4_full = k4_err = None
+            k4_full = k4_err = k4_bc = None
 
         d_bar = np.mean(d_jk, axis=0)
         cov = (n_blocks - 1) / n_blocks * (d_jk - d_bar).T @ (d_jk - d_bar)
@@ -274,7 +347,9 @@ def analyze_blocks(l_max, blocks, min_blocks_factor=5):
                 kappa2_r=k2_full, kappa2_r_err=k2_err,
                 kappa2_r_bc=k2_bc, kappa2_r_bc_err=k2_err,
                 kappa3_r=k3_full, kappa3_r_err=k3_err,
+                kappa3_r_bc=k3_bc, kappa3_r_bc_err=k3_err,
                 kappa4_r=k4_full, kappa4_r_err=k4_err,
+                kappa4_r_bc=k4_bc, kappa4_r_bc_err=k4_err,
             )
         )
 

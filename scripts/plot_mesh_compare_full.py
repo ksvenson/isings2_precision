@@ -72,9 +72,11 @@ def main():
     ap.add_argument("--l_max", type=int, default=8)
     ap.add_argument("-o", "--out_dir", default=None)
     ap.add_argument("--bias_corrected", action="store_true",
-                    help="also write mesh_compare_kappa2_r_bc_vs_invL.png: jackknife-bias-"
-                         "corrected kappa2_r on a linear y-axis (it can go negative). The raw "
-                         "kappa2_r carries a +(dim+1)/N statistical floor; see journal 2026-12-04.")
+                    help="also write mesh_compare_kappa{2,3,4}_r_bc_vs_invL.png: bias-corrected "
+                         "(second-order jackknife) cumulants on a linear y-axis with a zero line "
+                         "(corrected values can be negative). Raw kappa2_r carries a +(2l+2)/N "
+                         "floor and raw kappa4_r a ~1.5-error-bar negative bias at every N; see "
+                         "journal 2026-12-04 and 2026-12-11.")
     args = ap.parse_args()
 
     naive_by_n = collect(args.naive_dir)
@@ -130,38 +132,40 @@ def main():
         plt.close(fig)
         print(f"wrote {out}")
 
-    # ---- optional: bias-corrected kappa2_r (linear axis; can be negative) ----
+    # ---- optional: bias-corrected kappa2/3/4_r (linear axis; can be negative) ----
     if args.bias_corrected:
-        ncols = 3
-        nrows = int(np.ceil(len(ls) / ncols))
-        fig, axes = plt.subplots(nrows, ncols, figsize=(4.2 * ncols, 3.4 * nrows), sharex=True)
-        axes = np.atleast_1d(axes).ravel()
-        for i, l in enumerate(ls):
-            ax = axes[i]
-            for rows, color, fmt, lab in ((naive_rows, COLOR_NAIVE, "o-", "naive"),
-                                          (eqarea_rows, COLOR_EQAREA, "s-", "equal_area")):
-                v = np.array([rows[n][l]["kappa2_r_bc"] for n in ns], dtype=float)
-                e = np.array([rows[n][l]["kappa2_r_bc_err"] for n in ns], dtype=float)
-                ax.errorbar(inv_L, v, yerr=e, fmt=fmt, color=color, label=lab,
-                            ms=5, linewidth=1.6, capsize=3)
-            ax.axhline(0.0, color="gray", linewidth=1, linestyle="--", alpha=0.8)
-            ax.set_xscale("log")
-            ax.set_title(f"l = {l}", fontsize=11)
-            style_axes(ax)
-            ax.set_xlabel(r"$1/L$ (= $1/n_{\rm refine}$)")
-            if i % ncols == 0:
-                ax.set_ylabel(r"$\kappa_{2,r}$ (bias-corrected)")
-            if i == 0:
-                ax.legend(fontsize=9, frameon=False)
-        for j in range(len(ls), len(axes)):
-            axes[j].axis("off")
-        fig.suptitle(r"Bias-corrected $\kappa_{2,r}$: naive vs equal_area vs $1/L$ "
-                     f"(n_refine $\\leq$ {max(ns)}); 0 = exact SO(3)", fontsize=12)
-        fig.tight_layout(rect=[0, 0, 1, 0.94])
-        out = os.path.join(out_dir, "mesh_compare_kappa2_r_bc_vs_invL.png")
-        fig.savefig(out, dpi=150)
-        plt.close(fig)
-        print(f"wrote {out}")
+        for metric, label in (("kappa2_r", r"$\kappa_{2,r}$"), ("kappa3_r", r"$\kappa_{3,r}$"),
+                              ("kappa4_r", r"$\kappa_{4,r}$")):
+            ncols = 3
+            nrows = int(np.ceil(len(ls) / ncols))
+            fig, axes = plt.subplots(nrows, ncols, figsize=(4.2 * ncols, 3.4 * nrows), sharex=True)
+            axes = np.atleast_1d(axes).ravel()
+            for i, l in enumerate(ls):
+                ax = axes[i]
+                for rows, color, fmt, lab in ((naive_rows, COLOR_NAIVE, "o-", "naive"),
+                                              (eqarea_rows, COLOR_EQAREA, "s-", "equal_area")):
+                    v = np.array([rows[n][l][metric + "_bc"] for n in ns], dtype=float)
+                    e = np.array([rows[n][l][metric + "_bc_err"] for n in ns], dtype=float)
+                    ax.errorbar(inv_L, v, yerr=e, fmt=fmt, color=color, label=lab,
+                                ms=5, linewidth=1.6, capsize=3)
+                ax.axhline(0.0, color="gray", linewidth=1, linestyle="--", alpha=0.8)
+                ax.set_xscale("log")
+                ax.set_title(f"l = {l}", fontsize=11)
+                style_axes(ax)
+                ax.set_xlabel(r"$1/L$ (= $1/n_{\rm refine}$)")
+                if i % ncols == 0:
+                    ax.set_ylabel(label + " (bias-corrected)")
+                if i == 0:
+                    ax.legend(fontsize=9, frameon=False)
+            for j in range(len(ls), len(axes)):
+                axes[j].axis("off")
+            fig.suptitle(f"Bias-corrected {label}: naive vs equal_area vs $1/L$ "
+                         f"(n_refine $\\leq$ {max(ns)}); 0 = exact SO(3)", fontsize=12)
+            fig.tight_layout(rect=[0, 0, 1, 0.94])
+            out = os.path.join(out_dir, f"mesh_compare_{metric}_bc_vs_invL.png")
+            fig.savefig(out, dpi=150)
+            plt.close(fig)
+            print(f"wrote {out}")
 
     # ---- scalar metrics: Delta_s(a), Binder U4 ----
     naive_scalar, eqarea_scalar = [], []
