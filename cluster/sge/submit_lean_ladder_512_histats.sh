@@ -99,8 +99,13 @@ if [[ -n "${OUT_ROOT_BASE:-}" ]]; then
   : # caller chose explicitly; respect it
 elif [[ "${SKIP_PREWARM:-0}" == "1" ]]; then
   # newest first; -maxdepth/-mindepth keep this to the run dirs themselves
+  # Match <name>_YYYY-MM-DD exactly: a looser '<name>_*' also matches the
+  # sibling <run>_naive_logs / _eqarea_logs dirs, which running tasks write
+  # into later and so are usually the NEWEST -- recovery would then pick a
+  # log directory (found and fixed 2026-12-11).
   OUT_ROOT_BASE=$(find "$ROOT/campaign_runs" -mindepth 1 -maxdepth 1 -type d \
-                    -name 'lean_ladder_512_histats_*' -printf '%T@ %p\n' 2>/dev/null \
+                    -regextype posix-extended -regex '.*/lean_ladder_512_histats_[0-9]{4}-[0-9]{2}-[0-9]{2}' \
+                    -printf '%T@ %p\n' 2>/dev/null \
                   | sort -rn | head -1 | cut -d' ' -f2-)
   if [[ -z "$OUT_ROOT_BASE" ]]; then
     echo "ERROR: SKIP_PREWARM=1 but no campaign_runs/lean_ladder_512_histats_* dir exists." >&2

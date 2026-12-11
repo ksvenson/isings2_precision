@@ -351,9 +351,13 @@ internal verification.**
   writing a `manifest.json` (ladder, stats, coupling rule, mesh mode,
   simulator sha256) into `campaign_runs/<job_tag>/` before submitting.
   Non-`naive` pushes prewarm the mesh cache before production. Older
-  scripts do it by blocking on `qsub -sync y`; **use
-  `submit_lean_ladder_512_histats.sh` as the template for new pushes**: it
-  submits prewarm and production in one pass, holding equal_area
+  scripts do it by blocking on `qsub -sync y`. **New pushes start from
+  `cluster/sge/TEMPLATE_submit_lean_ladder.sh`** (generic, no references
+  to past pushes; `DRY_RUN=1` previews plan/cost/commands; seeds chosen
+  automatically past every range in any campaign's `jobs.txt`; supports
+  naive/equal_area/equal_rp; refuses unequal jackknife blocks and adding
+  to a campaign whose `manifest.json` disagrees with the CONFIG). It
+  submits prewarm and production in one pass, holding smoothed-mesh
   production with `-hold_jid`, and exits in about a second (safe to log
   out). That is safe only because its production tasks run with
   `REQUIRE_MESH_CACHE=1`, which fails a task in milliseconds if its cache

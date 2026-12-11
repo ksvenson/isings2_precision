@@ -5033,3 +5033,88 @@ map and a glossary. Commands in it were executed as written where
 possible here (build, venv, plotting, progress script, the pooling
 snippet verbatim, the qdel recipe); the SGE-specific ones were exercised
 through the stubbed qsub.
+
+## 2026-12-11: generic submit template; recovery-path bug in the two
+## existing submit scripts fixed
+
+**`cluster/sge/TEMPLATE_submit_lean_ladder.sh`** (new). Per user request:
+`submit_lean_ladder_512_histats.sh` was a poor template -- its comments
+are full of that push's specific numbers (96 shards, the 768 pooling,
+seed ranges) that go stale the moment one value changes. The template
+has one CONFIG block with generic explanations and no numbers tied to
+any campaign; everything derived is computed and printed, never written
+into a comment. Workflow: copy to `submit_<name>.sh`, set CAMPAIGN_NAME
+(refuses to run until set), `DRY_RUN=1` to preview, then submit.
+
+- **Fully detached** (same `-hold_jid` + `REQUIRE_MESH_CACHE` design as
+  the 2026-12-04 entry), generalized to any of naive / equal_area /
+  equal_rp: one prewarm pair (short/long) per smoothed mode, each holding
+  only its own mode's production.
+- **`DRY_RUN=1`** writes and submits nothing; prints the plan, per-size
+  estimated hours/run and memory (flagging time limits that look too
+  short), total CPU-hours, slot-hours and disk, the seed range, and every
+  qsub with its hold. Cost model calibrated to SCC: ~0.30 us/site/sweep
+  (scaled by updates per sweep) + ~0.31 us/site/measurement (scaled by
+  (l_max+1)^2), reproducing the n=512 push's ~24 h; memory 1.96 kB/site.
+- **Seeds automatic:** start after the highest range recorded in ANY
+  `campaign_runs/*/jobs.txt`, floor 950000 (everything older is below
+  that, recorded only in this journal). An explicit SEED_START is checked
+  for overlap against every recorded range.
+- **Refuses settings that silently corrupt the analysis**:
+  N_THERM/N_TRAJ not multiples of N_SKIP (the driver's measurement count
+  would be off by one), and N_TRAJ/N_SKIP not a multiple of
+  JACK_BLOCK_SIZE -- the driver then writes a SHORTER final block
+  (`lean_harmonic_stats.cc` ~:410), which the equal-block jackknife bias
+  correction does not handle.
+- **Refuses adding to an existing campaign whose manifest.json disagrees
+  with CONFIG** on any physics or per-run statistics value (numeric
+  compare, so 0.3 == 0.30); a different N_SHARDS only warns. Without this,
+  editing N_TRAJ and then using RESUME would mix incompatible data in one
+  directory.
+- Refuses a same-day full resubmission into an existing directory
+  (would silently double the data); adding must be explicit (RESUME=1).
+- Recovery is runtime switches that select a SUBSET of the defined
+  campaign and never change its definition: `RESUME=1 ONLY_MODES=...
+  ONLY_RUNGS=...`, `SKIP_PREWARM=1`.
+- manifest.json now also records git commit (flagging uncommitted
+  changes), the submit script path and template version.
+
+Tests: validation refusals; dry run; stubbed submission graph; same-day
+refusal; recovery with seed continuation; manifest-mismatch refusal
+(N_TRAJ, COUPLING_RULE) and acceptance (0.3 vs 0.30, N_SHARDS warning);
+SKIP_PREWARM refusing before writing anything; auto seeds across two
+campaigns; explicit overlapping SEED_START refused; failure injection.
+Then **end to end with real binaries**: a stub qsub that executes every
+array task in submission order ran a 3-mode, 3-size, 3-shard campaign
+(10 arrays, 54 tasks, 0 failures); `job_progress.sh` and every analysis
+command the script printed ran cleanly (all plots incl. bias-corrected,
+three-mesh comparison). Then a genuine prewarm failure (directory placed
+where the n=8 cache file goes): prewarm self-check failed, the 3 held
+production tasks failed in milliseconds with the clear message, no data
+written; after fixing, the identical recovery command succeeded, seeds
+unique.
+
+The template caught a dry-run bug during testing: job ids assigned inside
+`$(...)` (a subshell) were lost, so every preview id was identical; the
+submit functions now set a variable in the current shell instead.
+
+**Bug fixed in `submit_lean_ladder_768.sh` and
+`submit_lean_ladder_512_histats.sh`:** the SKIP_PREWARM recovery path
+picked "the newest `<name>_*` directory", which also matches the sibling
+`<run>_naive_logs` / `<run>_eqarea_logs` directories. Running tasks write
+into those, so they are usually the newest, and recovery resolved to a
+log directory, found no caches, and refused. Reproduced, then fixed by
+matching `<name>_YYYY-MM-DD` exactly; verified for both scripts. It failed
+safe (refused), but it made recovery unusable in exactly the case it
+exists for.
+
+**`job_progress.sh`**: shard count now defaults to the manifest's
+`n_shards`; the prewarm section covers equal_rp as well as equal_area,
+reads the step from the manifest, and judges a cache complete by its
+exact byte size.
+
+**WORKFLOW.md** part B rewritten around the template (preview step,
+recovery table, what limits a large N_SHARDS, deleting a campaign).
+Analysis-time claim measured rather than guessed: linear, ~1.35 ms per
+jackknife block per mesh size per mode (1.7 s / 4.5 s / 12.1 s at 32 / 96
+/ 256 shards of 35 blocks); a default shard file is 788 KB.

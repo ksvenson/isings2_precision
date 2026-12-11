@@ -86,96 +86,106 @@ ls bin/                                   # should list 6 programs
 
 A **campaign** (also called a **push**) is one batch of simulations: a set
 of mesh sizes, each simulated many times independently, for one or more
-mesh types. Each campaign has its own **submit script** in
-`cluster/sge/submit_*.sh`.
+mesh types. Each campaign gets its own **submit script**, made from a
+template.
 
-### B1. Choose a template and copy it
-
-**Use `cluster/sge/submit_lean_ladder_512_histats.sh` as the template.**
-It is the newest one and the only one that submits everything at once and
-exits. Older submit scripts wait for hours inside your login session (see
-"Older scripts" below).
-
-Always **copy** rather than edit an existing script. Each script is the
-record of exactly how its campaign's data was produced.
+### B1. Copy the template and name your campaign
 
 ```bash
-cp cluster/sge/submit_lean_ladder_512_histats.sh cluster/sge/submit_<my_name>.sh
+cp cluster/sge/TEMPLATE_submit_lean_ladder.sh cluster/sge/submit_<name>.sh
 ```
 
-### B2. Set the knobs
+Open your copy and set `CAMPAIGN_NAME` in its **CONFIG** block (the
+template refuses to run until you do). Keep the script after the campaign
+runs: it is the record of exactly how that campaign's data was produced.
 
-Open your copy and change only what your experiment needs. The settings
-fall into three groups:
+### B2. Set the CONFIG block
+
+Everything about a campaign is set in one block at the top of the script,
+in four groups:
 
 | Group | Settings | Change them when... |
 |---|---|---|
-| **Physics** (what is simulated) | `L_MAX`, `COUPLING_RULE`, `EQUAL_AREA_ITERS`, `EQUAL_AREA_STEP`, the ladder (`LADDER_SHORT` / `LADDER_LONG`) | ...you want to study a different system. Changing these makes results incomparable with earlier campaigns. |
-| **Statistics** (how precise) | **`N_SHARDS`**, `N_TRAJ`, `N_SKIP`, `N_WOLFF`, `N_METROPOLIS`, `JACK_BLOCK_SIZE`, `N_THERM` | ...you want smaller error bars. **Change `N_SHARDS` and leave the rest alone** (see below). |
-| **Infrastructure** (how it runs) | `H_RT_*` (time limits), `PE_LONG` (memory slots), seed bases, directory names, `MODES` (which mesh types to submit; default both) | ...jobs hit time or memory limits, or seeds would overlap another campaign. |
+| **Physics** (what is simulated) | `MODES` (naive / equal_area / equal_rp), `LADDER` (mesh sizes), `L_MAX`, `COUPLING_RULE`, `EQUAL_AREA_ITERS`, `EQUAL_AREA_STEP` | ...you want a different experiment. Results are only comparable, or poolable, with campaigns that used the same values. |
+| **Statistics** (how precise) | **`N_SHARDS`**, `N_TRAJ`, `N_SKIP`, `N_WOLFF`, `N_METROPOLIS`, `JACK_BLOCK_SIZE`, `N_THERM` | ...you want smaller error bars. **Change `N_SHARDS` and leave the rest alone** (below). |
+| **Cluster resources** | `LONG_FROM`, the `H_RT_*` time limits, `PE_LONG` | ...a preview (B3) warns that a time limit looks too short. |
+| **Seeds** | `SEED_START` | Normally never. `auto` picks seeds no earlier campaign has used. |
+
+**Edit the file; don't override settings from the command line.** The
+file is what git keeps, so it's the record of what the campaign was.
 
 **Why `N_SHARDS` is the setting for precision.** Error bars shrink as
-1/√(total measurements), and total measurements per mesh size =
+1/√(measurements), and measurements per mesh size =
 `N_SHARDS × N_TRAJ / N_SKIP`. Raising `N_SHARDS` adds more independent
-runs *without making any single job longer*. Raising `N_TRAJ` gives the same
-statistics but makes every job longer, so more of them hit the time limit.
-The other statistics settings were measured to be near-optimal already
+jobs *without making any single job longer*. Raising `N_TRAJ` gives the same
+statistics but lengthens every job, so more of them hit the time limit.
+The other statistics settings were measured to be near-optimal
 (`journal.md`, 2026-12-04). Halving the error bars costs 4× the shards.
 
-**Bigger meshes need more time and memory.** Run time per job grows with
-the number of sites, `10·n² + 2` for mesh size `n` (memory too, at
-~2 kB per site). For guidance, one job at `n = 512` takes roughly a day.
+The template checks the settings and refuses combinations that would
+quietly produce bad data. For example, `N_TRAJ / N_SKIP` must be a whole
+multiple of `JACK_BLOCK_SIZE`; otherwise every run ends with a short
+jackknife block, which breaks the bias correction.
 
-**Seeds must not overlap other campaigns.** The template computes its
-seed ranges from `N_SHARDS` and stops with an error if they would overlap
-an earlier campaign. If you copy it for a new campaign, move
-`SEED_NAIVE_SHORT` past the last campaign's range.
-
-### B3. Submit
+### B3. Preview
 
 ```bash
-bash cluster/sge/submit_<my_name>.sh
+DRY_RUN=1 bash cluster/sge/submit_<name>.sh
 ```
 
-This takes about a second. It:
+This submits nothing and writes nothing. It prints:
 
-1. writes `campaign_runs/<name>_<date>/manifest.json`, a record of every
-   setting used;
-2. submits all the jobs to the cluster's scheduler (SGE);
-3. appends their job IDs to `campaign_runs/<name>_<date>/jobs.txt`
-   (a later resubmission into the same directory adds to it, never
-   overwrites it);
-4. prints how to monitor and how to cancel.
+- every mesh size with its estimated **hours per run** and **memory**,
+  flagging any whose time limit looks too short;
+- total **CPU-hours** and **disk space**;
+- the **seed range** it will use;
+- every `qsub` command it would run, and which jobs wait for which.
+
+The estimates are calibrated on earlier SCC runs and good to roughly ±30%.
+
+### B4. Submit
+
+```bash
+bash cluster/sge/submit_<name>.sh
+```
+
+This takes about a second. It writes `campaign_runs/<name>_<date>/`
+containing `manifest.json` (every setting, plus the git commit and
+program checksum) and `jobs.txt` (every job ID and seed range), submits
+all the jobs, and prints how to monitor, cancel, and analyze.
 
 **You can log out as soon as it returns.** The jobs belong to the
 scheduler, not to your login session.
 
-Use `bash script.sh`, not `./script.sh`; the scripts are not marked
-executable. Never use `sh script.sh`, which runs a different shell that
+Use `bash script.sh`, not `./script.sh` (the scripts aren't marked
+executable), and never `sh script.sh`, which runs a different shell that
 these scripts don't support.
 
-**What happens inside the cluster** (you don't need to do anything):
+**What happens on the cluster** (no action needed):
 
 ```
-  prewarm_short ──holds──▶ equal_area production, small meshes
-  prewarm_long  ──holds──▶ equal_area production, large meshes
-  naive production (small and large meshes)      starts immediately
+  naive production                                 starts immediately
+  prewarm (small meshes) ──holds──▶ smoothed-mesh production, small meshes
+  prewarm (large meshes) ──holds──▶ smoothed-mesh production, large meshes
 ```
 
-"Prewarm" precomputes the smoothed (equal_area) mesh once per mesh size,
-so that the many production jobs can load it instead of each spending
-hours recomputing it. The equal_area production jobs wait for it
-automatically.
+(one prewarm/production pair per smoothed mesh type, equal_area and/or
+equal_rp)
 
-### B4. Monitor
+"Prewarm" computes each smoothed mesh once and caches it, so the many
+production jobs load it instead of each recomputing it, which takes hours
+at large sizes. If a prewarm fails, the production jobs that depend on it
+stop within a second with a clear message rather than wasting hours.
+
+### B5. Monitor
 
 ```bash
-bash cluster/sge/job_progress.sh campaign_runs/<name>_<date> <N_SHARDS>
+bash cluster/sge/job_progress.sh campaign_runs/<name>_<date>
 ```
 
-This shows how many jobs are queued or running, which prewarmed meshes
-exist, how many result files have landed per mesh size, and whether any
-result file is damaged. For more detail:
+This shows queued/running counts, which smoothed meshes are ready, how
+many result files have landed per mesh size and type, and whether any
+result file is damaged. More detail:
 
 ```bash
 qstat -u $USER -g d      # every one of your tasks and its state
@@ -183,43 +193,80 @@ qstat -j <job_id>        # why a particular job is still waiting
 ```
 
 Job states: `qw` waiting in queue · `r` running · `hqw` held, waiting on
-another job (normal for equal_area production during prewarm) · `Eqw`
+another job (normal for smoothed-mesh production during prewarm) · `Eqw`
 error, needs attention.
 
-### B5. Know when it's done
+Logs: `campaign_runs/<name>_<date>_prewarm_logs/` and
+`campaign_runs/<name>_<date>_<naive|eqarea|eqrp>_logs/`, one file per
+task, named `<job_name>.o<job_id>.<task_number>`.
 
-It's finished when `qstat -u $USER` shows nothing from this campaign and
-`job_progress.sh` shows the expected number of shards for every mesh size
-in both `naive/` and `eqarea/`. To confirm that jobs exited cleanly:
+### B6. Know when it's done
+
+It's finished when `qstat -u $USER` shows nothing from it and
+`job_progress.sh` shows every mesh size complete for every mesh type. To
+confirm that jobs exited cleanly:
 
 ```bash
-qacct -j <job_id> | grep -c 'exit_status  0'    # job ids are in jobs.txt
+qacct -j <job_id> | grep -c 'exit_status  0'    # job IDs are in jobs.txt
 ```
 
-### B6. If something goes wrong
+### B7. If something goes wrong
 
 | Symptom | Meaning | What to do |
 |---|---|---|
-| Submit script prints `submission failed partway` | Some jobs were submitted before an error | It lists their IDs: `qdel` them, fix the cause, resubmit |
-| A task log says `mesh cache ... missing or incomplete` | That mesh size's prewarm failed, so its equal_area jobs stopped immediately (on purpose, to save hours) | Look at the prewarm log in `campaign_runs/<name>_<date>/`, then rerun just that mesh size (next row) |
-| One mesh size's prewarm failed and you've fixed the cause | Redo just that size's equal_area work, in the same directory | `MODES=equal_area LADDER_SHORT="" LADDER_LONG=512 OUT_ROOT_BASE=campaign_runs/<name>_<date> bash cluster/sge/submit_<my_name>.sh` (put the size in whichever of `LADDER_SHORT`/`LADDER_LONG` it belongs to). `MODES=equal_area` leaves the naive results alone; new seeds are chosen automatically so they don't repeat the first submission's |
-| Prewarmed meshes already exist; only production needs submitting | — | `SKIP_PREWARM=1 bash cluster/sge/submit_<my_name>.sh` |
-| `job_progress.sh` reports a `RAGGED` file | A job was killed mid-write (usually the time limit) | Analysis drops the damaged last block automatically. If many jobs hit the limit, raise `H_RT_LONG` next time |
-| Jobs sit in `qw` for a long time | The cluster is busy, or the request is large | `qstat -j <id>` explains. Shorter time limits and fewer memory slots queue faster |
-| You want to cancel the whole campaign | — | `qdel $(awk '!/^#/{print $2}' campaign_runs/<name>_<date>/jobs.txt)` (cancels every submission into that directory) |
+| `submission failed partway` | Some jobs went in before an error | It lists their IDs: `qdel` them, fix the cause, resubmit |
+| A task log says `mesh cache ... missing or incomplete` | That size's prewarm failed, so its smoothed-mesh jobs stopped (on purpose) | Read the prewarm log (`..._prewarm_logs/`), fix the cause, then redo just that part (next row) |
+| You need to redo one mode/size | — | `RESUME=1 ONLY_MODES=equal_area ONLY_RUNGS=512 bash cluster/sge/submit_<name>.sh` adds to the same campaign; new seeds are chosen automatically |
+| Smoothed meshes exist, only production is needed | — | `SKIP_PREWARM=1 bash cluster/sge/submit_<name>.sh` |
+| `... already exists. To add to it use RESUME=1` | A campaign of that name was already started today | `RESUME=1` to add to it on purpose; otherwise choose a new `CAMPAIGN_NAME` |
+| `CONFIG no longer matches the campaign` | You edited physics/statistics settings, then tried to add to an existing campaign | Restore the listed values, or start a new campaign. (Mixing them would make the data incomparable.) |
+| `job_progress.sh` reports a `RAGGED` file | A job was killed mid-write (usually its time limit) | Analysis drops the damaged final block automatically. If many hit the limit, raise the time limit next time |
+| Jobs sit in `qw` for a long time | The cluster is busy, or the request is large | `qstat -j <id>` explains; shorter time limits and fewer `PE_LONG` slots queue faster |
+| You want to cancel the whole campaign | — | `qdel $(awk '!/^#/{print $2}' campaign_runs/<name>_<date>/jobs.txt)` |
 
-### Older scripts
+### B8. Scaling up: what limits a large `N_SHARDS`
 
-Submit scripts other than `submit_lean_ladder_512_histats.sh` wait inside
-your session (`qsub -sync y`) for hours while meshes are prewarmed. If you
-must run one, start it in a way that survives logging out:
+The scripts never request "more nodes". Each run is an independent
+one-slot task, and the scheduler starts tasks wherever and whenever slots
+free up. Raising `N_SHARDS` therefore never fails by itself; it changes
+these, roughly in the order you'll notice them:
+
+1. **Wall-clock time.** SCC caps how many slots one user can use at once
+   (`qquota -u $USER` shows yours). Beyond that cap extra tasks wait, so
+   total time grows roughly in proportion to total CPU-hours (shown by the
+   preview).
+2. **Disk space.** About 0.8 MB per result file at the default settings
+   (the preview shows the total). Check the project quota before a very
+   large campaign.
+3. **Analysis time.** Grows linearly with the number of jackknife blocks,
+   about 1.4 ms per block per mesh size and type (measured): roughly 5 s
+   per size at 96 shards, 1 min at 1000. A full 15-size, two-type figure
+   takes ~2 min at 96 shards.
+4. **Array size.** One task array can't exceed the scheduler's limit:
+   75,000 by default in SGE; `qconf -sconf | grep max_aj` shows SCC's. The
+   preview warns if you'd exceed it, which takes thousands of shards.
+
+### B9. Deleting a failed or unwanted campaign
 
 ```bash
-nohup bash cluster/sge/submit_<old>.sh > submit.log 2>&1 &
-disown
+R=campaign_runs/<name>_<date>
+qdel $(awk '!/^#/{print $2}' $R/jobs.txt)     # 1. stop its jobs; check qstat -u $USER is clear
+find campaign_runs -lname "*$(basename $R)*"   # 2. must print nothing: no other campaign links to it
+rm -rf "$R" "${R}"_*_logs                      # 3. the run directory and its log directories
 ```
 
-Better: copy the template above instead.
+Delete your copy of the submit script too if you aren't keeping any of
+its data. Never delete the template, the `*_task.sh` scripts, `build.sh`
+or `job_progress.sh`; every campaign uses them.
+
+### Older submit scripts
+
+`submit_lean_ladder_512_histats.sh`, `submit_lean_ladder_768.sh` and the
+other `submit_*.sh` files are the records of specific past campaigns. Use
+the template for new ones. Most older scripts also wait inside your login
+session for hours; if you must rerun one, start it with
+`nohup bash <script> > submit.log 2>&1 & disown` so it survives logging
+out.
 
 ---
 
@@ -228,6 +275,9 @@ Better: copy the template above instead.
 Everything here only reads data, so it is safe to re-run.
 
 ### C1. The main figure: symmetry-breaking vs mesh size
+
+The submit script prints the exact analysis commands for your campaign
+when it finishes; these are the same commands written out.
 
 ```bash
 R=campaign_runs/<name>_<date>
@@ -248,6 +298,13 @@ This writes into `$R/plots/`:
 **Reading the main figure:** each panel's x-axis is 1/(mesh size), so the
 continuum limit is the left edge. Exact spherical symmetry means κ₂,ᵣ = 0.
 The question is whether the curves head to zero toward the left.
+
+If the campaign includes all three mesh types, the three-way comparison
+is:
+
+```bash
+.venv_plot/bin/python scripts/compare_three_mesh_kappa2r.py --base $R --l_max 8
+```
 
 ### C2. The numbers behind the figure
 
@@ -272,9 +329,10 @@ done
 
 The analysis picks up every `*_lean_*.dat` file in a directory. Only
 combine mesh sizes that are in both ladders, and only campaigns whose seed
-ranges don't overlap (each campaign records its range in `jobs.txt`).
-`submit_lean_ladder_512_histats.sh` prints a ready-made version of this
-for combining with the 768 campaign.
+ranges don't overlap (each records its range in `jobs.txt`; campaigns
+made from the template never overlap). Compare the two `manifest.json`
+files first: every physics and statistics value except `n_shards` must
+match.
 
 ### C4. Other analyses
 
@@ -300,6 +358,7 @@ grp/                   symmetry-group data read by the programs
 bin/                   compiled programs (made by cluster/build.sh; not in git)
 cluster/build.sh       builds bin/
 cluster/sge/           cluster job scripts:
+  TEMPLATE_submit_lean_ladder.sh   copy this to start a campaign
   submit_*.sh            one per campaign; the file you run
   *_task.sh              what each individual cluster job does (called by submit_*)
   job_progress.sh        progress report for a running campaign

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Progress of a running (or finished) lean_harmonic_stats push.
 #
-#   cluster/sge/job_progress.sh campaign_runs/lean_ladder_768_<date> [n_shards]
+#   cluster/sge/job_progress.sh campaign_runs/<campaign>_<date> [n_shards]
+#
+# n_shards defaults to the "n_shards" recorded in the campaign's
+# manifest.json (32 if there is none).
 #
 # Two views, because `qstat` alone answers the wrong question. qstat tells
 # you what the SCHEDULER is doing; what you usually want to know is how
@@ -17,8 +20,12 @@
 set -euo pipefail
 
 OUT_ROOT="${1:?usage: job_progress.sh <campaign_runs/...> [n_shards]}"
-N_SHARDS="${2:-32}"
 OUT_ROOT="${OUT_ROOT%/}"
+MANIFEST="$OUT_ROOT/manifest.json"
+mget() { [[ -f "$MANIFEST" ]] && sed -nE "s/.*\"$1\": *\"?([^\",}]*)\"?.*/\1/p" "$MANIFEST" | head -1; }
+N_SHARDS="${2:-$(mget n_shards)}"; N_SHARDS="${N_SHARDS:-32}"
+STEP_FMT=$(printf '%.3f' "$(mget equal_area_step || true)" 2>/dev/null || true)
+[[ -n "$STEP_FMT" && "$STEP_FMT" != 0.000 ]] || STEP_FMT=0.300
 
 echo "=== scheduler (your jobs) ==="
 if command -v qstat >/dev/null 2>&1; then
@@ -40,41 +47,37 @@ echo "  states: qw=queued  r=running  Eqw=error  t/dr=transferring/deleting"
 
 # Prewarm runs BEFORE any shard file can exist, so without this section the
 # tool reports "no output yet" for hours and looks stuck. One cache file
-# appears per completed ladder point.
-echo
-echo "=== prewarm: equal_area mesh cache ==="
-if [[ -d "$OUT_ROOT/mesh_cache" ]]; then
-  shopt -s nullglob
-  cached=("$OUT_ROOT"/mesh_cache/*_eqarea_*.dat)
-  if ((${#cached[@]})); then
-    printf '%s\n' "${cached[@]}" \
-      | sed -E 's#.*/q5k([0-9]+)_eqarea_.*#\1#' | sort -n \
-      | while read -r n; do printf "    n_refine=%-5s cached\n" "$n"; done
-  fi
-  # still-missing points, if the ladder can be recovered from the manifest
-  if [[ -f "$OUT_ROOT/manifest.json" ]]; then
-    ladder=$(sed -nE 's/.*"ladder": \[([0-9, ]*)\].*/\1/p' "$OUT_ROOT/manifest.json" | tr -d ' ')
-    if [[ -n "$ladder" ]]; then
-      missing=()
-      IFS=',' read -r -a L <<<"$ladder"
-      for n in "${L[@]}"; do
-        [[ -s "$OUT_ROOT/mesh_cache/q5k${n}_eqarea_step0.300.dat" ]] || missing+=("$n")
-      done
-      echo "    ---"
-      echo "    cached ${#cached[@]}/${#L[@]} ladder points"
-      if ((${#missing[@]})); then
-        echo "    still relaxing: ${missing[*]}"
-      else
-        echo "    PREWARM COMPLETE -- production can be submitted"
-      fi
+# appears per completed (mesh type, size). Covers equal_area and equal_rp;
+# naive needs no prewarm.
+ladder=$(sed -nE 's/.*"ladder": \[([0-9, ]*)\].*/\1/p' "$MANIFEST" 2>/dev/null | tr -d ' ' || true)
+IFS=',' read -r -a L <<<"$ladder"
+shopt -s nullglob
+for spec in "eqarea:equal_area" "eqrp:equal_rp"; do
+  sfx=${spec%%:*}; mode=${spec#*:}
+  cached=("$OUT_ROOT"/mesh_cache/q5k*_${sfx}_step*.dat)
+  # report a mode only if this campaign uses it (has its data dir) or has caches for it
+  [[ -d "$OUT_ROOT/$sfx" ]] || ((${#cached[@]})) || continue
+  echo
+  echo "=== prewarm: $mode mesh cache ==="
+  done_n=(); missing=()
+  for n in "${L[@]}"; do
+    [[ -n "$n" ]] || continue
+    f="$OUT_ROOT/mesh_cache/q5k${n}_${sfx}_step${STEP_FMT}.dat"
+    # complete = exactly 4 + 24*(10n^2+2) bytes (S2.h WritePositions, q=5)
+    if [[ "$(stat -c%s "$f" 2>/dev/null || echo 0)" == "$(( 240 * n * n + 52 ))" ]]; then
+      done_n+=("$n"); else missing+=("$n"); fi
+  done
+  if ((${#L[@]} == 0)) || [[ -z "$ladder" ]]; then
+    echo "    ${#cached[@]} cache file(s) (no manifest ladder to compare against)"
+  else
+    echo "    cached (${#done_n[@]}/${#L[@]}): ${done_n[*]:-none}"
+    if ((${#missing[@]})); then
+      echo "    not yet:        ${missing[*]}"
+    else
+      echo "    PREWARM COMPLETE"
     fi
   fi
-  if ((${#cached[@]} == 0)); then
-    echo "    (no cache files yet -- the first relaxations are still running)"
-  fi
-else
-  echo "    (no mesh_cache/ dir)"
-fi
+done
 
 echo
 echo "=== data on disk: $OUT_ROOT ==="
@@ -112,7 +115,7 @@ for f in "$OUT_ROOT"/*/*_lean_*.dat; do
     bad=1
   fi
 done
-[[ $bad -eq 0 ]] && echo "  all shard files have uniform line width"
+if [[ $bad -eq 0 ]]; then echo "  all shard files have uniform line width"; fi
 
 cat <<EOF
 
@@ -121,4 +124,5 @@ cat <<EOF
   qstat -j <jobid>                # why a job is still queued
   qacct -j <jobid> | grep -c 'exit_status  0'   # after it finishes
   tail -f ${OUT_ROOT}_*_logs/*.o<jobid>.<taskid>   # a live task's stdout
+  awk '!/^#/{print \$2}' $OUT_ROOT/jobs.txt       # this campaign's job ids (template-made campaigns)
 EOF
